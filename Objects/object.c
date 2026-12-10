@@ -382,14 +382,17 @@ _Py_DecRefSharedIsDead(PyObject *o, const char *filename, int lineno)
     Py_ssize_t new_shared;
     Py_ssize_t shared = _Py_atomic_load_ssize_relaxed(&o->ob_ref_shared);
     do {
-        should_queue = (shared == 0 || shared == _Py_REF_MAYBE_WEAKREF);
+        // A deferred object's shared count bottoms out at the bias.
+        Py_ssize_t count = shared & ~_Py_REF_MAYBE_WEAKREF;
+        should_queue = (count == 0 ||
+                        count == _Py_REF_SHARED(_Py_REF_DEFERRED, 0));
 
         if (should_queue) {
             // If the object had refcount zero, not queued, and not merged,
             // then we enqueue the object to be merged by the owning thread.
             // In this case, we don't subtract one from the reference count
             // because the queue holds a reference.
-            new_shared = _Py_REF_QUEUED;
+            new_shared = count | _Py_REF_QUEUED;
         }
         else {
             // Otherwise, subtract one from the reference count. This might
@@ -416,6 +419,10 @@ _Py_DecRefSharedIsDead(PyObject *o, const char *filename, int lineno)
     else if (new_shared == _Py_REF_MERGED) {
         // refcount is zero AND merged
         return 1;
+    }
+    else if (new_shared == _Py_REF_SHARED(_Py_REF_DEFERRED, _Py_REF_MERGED)) {
+        // deferred, and frames may still refer to it
+        _PyGC_ZCTPush(o);
     }
     return 0;
 }
@@ -462,6 +469,10 @@ _Py_MergeZeroLocalRefcount(PyObject *op)
         // i.e., the shared refcount is zero (only the flags are set) so we
         // deallocate the object.
         _Py_Dealloc(op);
+    }
+    else if (new_shared == _Py_REF_SHARED(_Py_REF_DEFERRED, _Py_REF_MERGED)) {
+        // deferred, and frames may still refer to it
+        _PyGC_ZCTPush(op);
     }
 }
 
@@ -2833,16 +2844,7 @@ int
 PyUnstable_Object_EnableDeferredRefcount(PyObject *op)
 {
 #ifdef Py_GIL_DISABLED
-    if (!PyType_IS_GC(Py_TYPE(op))) {
-        // Deferred reference counting doesn't work
-        // on untracked types.
-        return 0;
-    }
-
-    if (!PyObject_GC_IsTracked(op)) {
-        // When deferred refcount is enabled, the object will only be
-        // deallocated by the tracing garbage collector. So it must be tracked
-        // by the garbage collector.
+    if (_Py_IsImmortal(op)) {
         return 0;
     }
 

@@ -84,6 +84,7 @@ struct collection_state {
     struct worklist legacy_finalizers;
     struct worklist wrcb_to_call;
     struct worklist objs_to_decref;
+    _PyObjectStack zct_dead;    // dead zero count table entries (refcnt 1)
 };
 
 // iterate over a worklist
@@ -398,6 +399,11 @@ gc_visit_heaps_lock_held(PyInterpreterState *interp, mi_block_visit_fun *visitor
                                   visitor, arg)) {
             return -1;
         }
+        arg->offset = offset_base;
+        if (!mi_heap_visit_blocks(&m->heaps[_Py_MIMALLOC_HEAP_GC_FRAMES], true,
+                                  visitor, arg)) {
+            return -1;
+        }
     }
 
     // visit blocks in abandoned segments (from dead threads) of the
@@ -410,6 +416,11 @@ gc_visit_heaps_lock_held(PyInterpreterState *interp, mi_block_visit_fun *visitor
     }
     arg->offset = offset_pre;
     if (!mi_abandoned_visit_blocks(subproc, _Py_MIMALLOC_HEAP_GC_PRE, true,
+                                   visitor, arg)) {
+        return -1;
+    }
+    arg->offset = offset_base;
+    if (!mi_abandoned_visit_blocks(subproc, _Py_MIMALLOC_HEAP_GC_FRAMES, true,
                                    visitor, arg)) {
         return -1;
     }
@@ -486,10 +497,6 @@ gc_visit_thread_stacks(PyInterpreterState *interp, struct collection_state *stat
 static bool
 gc_maybe_untrack(PyObject *op)
 {
-    if (_PyObject_HasDeferredRefcount(op)) {
-        // deferred refcounting only works if the object is tracked
-        return false;
-    }
     // Currently we only check for tuples containing only non-GC objects.  In
     // theory we could check other immutable objects that contain references
     // to non-GC objects.
@@ -894,6 +901,12 @@ exit:
 static void
 queue_untracked_obj_decref(PyObject *op, struct collection_state *state)
 {
+    if (Py_REFCNT(op) == _Py_REF_DEFERRED) {
+        // Deferred: the ZCT scan later in this pause decides whether a
+        // frame still refers to it.
+        _PyGC_ZCTPush(op);
+        return;
+    }
     assert(Py_REFCNT(op) == 0);
     // gh-142975: We have to treat frozen objects as untracked in this function
     // or else they might be picked up in a future collection, which breaks the
@@ -912,6 +925,473 @@ queue_untracked_obj_decref(PyObject *op, struct collection_state *state)
 
 }
 
+// --- zero count table (ZCT) ------------------------------------------------
+//
+// Deferred reference counting in the style of Deutsch & Bobrow. An object
+// with _PyGC_BITS_DEFERRED counts its heap references and strong stack
+// references on top of the _Py_REF_DEFERRED bias; references from
+// interpreter frames that are tagged as deferred are not counted. When the
+// count drops to the bias, the decref (or merge) calls _PyGC_ZCTPush(). A
+// ZCT scan stops the world, marks entries that are referenced from any
+// frame, and frees the entries that are unmarked and still at the bias.
+//
+// Frames that can hold deferred references:
+//  - frames on a thread's frame chain, and _PyCStackRefs: walked directly;
+//  - frames embedded in generator/coroutine/async-generator objects and in
+//    frame objects that own their frame: these objects are allocated in their
+//    own mimalloc heap (_Py_MIMALLOC_HEAP_GC_FRAMES) so the scan can visit
+//    them without walking the whole GC heap.
+//
+// The scan uses two GC bits as scratch space; they are otherwise only used
+// while the cyclic GC is running, which holds gcstate->collecting, as the
+// scan does.
+#define ZCT_MEMBER _PyGC_BITS_UNREACHABLE   // entry of the current scan
+#define ZCT_SEEN   _PyGC_BITS_ALIVE         // referenced from some frame
+
+#define ZCT_MIN_THRESHOLD 1024
+
+struct zct_scan {
+    PyInterpreterState *interp;
+    _PyObjectStack entries;     // unique entries, ZCT_MEMBER set
+    int skip;                   // a frame without a stack pointer was seen
+    Py_ssize_t n_entries;
+    Py_ssize_t n_revived;
+    Py_ssize_t n_kept;
+    Py_ssize_t n_freed;
+    Py_ssize_t n_frames_objects;
+    Py_ssize_t n_stack_refs;
+    Py_ssize_t n_revived_gc;
+};
+
+static Py_ssize_t
+zct_threshold(PyInterpreterState *interp)
+{
+    Py_ssize_t t = _Py_atomic_load_ssize_relaxed(&interp->gc.zct.threshold);
+    return t > 0 ? t : ZCT_MIN_THRESHOLD;
+}
+
+void
+_PyGC_ZCTPush(PyObject *op)
+{
+    assert(!_Py_IsImmortal(op));
+    // Every caller merged the refcount first, so every later decref to the
+    // bias goes through _Py_DecRefShared() and queues the object again.
+    assert(_Py_REF_IS_MERGED(_Py_atomic_load_ssize_relaxed(&op->ob_ref_shared)));
+
+    // Best-effort de-duplication: an object whose count bounces between the
+    // bias and one above it is queued once per scan. A lost bit only causes
+    // a duplicate entry, which the scan removes.
+    uint8_t bits = _Py_atomic_load_uint8_relaxed(&op->ob_gc_bits);
+    if (bits & _PyGC_BITS_ZCT_QUEUED) {
+        return;
+    }
+    _Py_atomic_or_uint8(&op->ob_gc_bits, _PyGC_BITS_ZCT_QUEUED);
+
+    PyThreadState *ts = _PyThreadState_GET();
+    if (ts == NULL) {
+        // No thread state: nothing we can do but leak it.
+        _PyObject_CLEAR_GC_BITS(op, _PyGC_BITS_ZCT_QUEUED);
+        return;
+    }
+    _PyThreadStateImpl *tstate = (_PyThreadStateImpl *)ts;
+    if (_PyObjectStack_Push(&tstate->gc.zct, op) < 0) {
+        _PyObject_CLEAR_GC_BITS(op, _PyGC_BITS_ZCT_QUEUED);
+        return;
+    }
+    if (_PyType_IS_GC(Py_TYPE(op))) {
+        // For the cyclic GC's allocation heuristic, a queued object counts
+        // as deallocated: otherwise a large table looks like a growing young
+        // generation and triggers full collections. Undone if the object is
+        // revived (zct_scan_world_stopped) or freed (zct_free_dead).
+        tstate->gc.alloc_count--;
+    }
+    if (++tstate->gc.zct_size >= zct_threshold(ts->interp) &&
+        !tstate->gc.zct_requested)
+    {
+        tstate->gc.zct_requested = 1;
+        _Py_ScheduleGC(ts);
+    }
+}
+
+// Move one list of pushed objects into the scan, removing duplicates.
+static void
+zct_gather(struct zct_scan *scan, _PyObjectStack *src)
+{
+    PyObject *op;
+    while ((op = _PyObjectStack_Pop(src)) != NULL) {
+        if (gc_has_bit(op, ZCT_MEMBER)) {
+            continue;   // duplicate
+        }
+        if (_Py_IsImmortal(op)) {
+            // Made immortal after being queued (for example, interned).
+            gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            continue;
+        }
+        gc_set_bit(op, ZCT_MEMBER);
+        if (_PyObjectStack_Push(&scan->entries, op) < 0) {
+            // Out of memory: it waits for the cyclic GC instead.
+            gc_clear_bit(op, ZCT_MEMBER | _PyGC_BITS_ZCT_QUEUED);
+            continue;
+        }
+        scan->n_entries++;
+    }
+}
+
+static inline void
+zct_mark(PyObject *op)
+{
+    if (gc_has_bit(op, ZCT_MEMBER)) {
+        gc_set_bit(op, ZCT_SEEN);
+    }
+}
+
+static inline void
+zct_mark_stackref(_PyStackRef ref)
+{
+    if (!PyStackRef_IsNullOrInt(ref)) {
+        zct_mark(PyStackRef_AsPyObjectBorrow(ref));
+    }
+}
+
+static int
+zct_visit_mark(PyObject *op, void *arg)
+{
+    zct_mark(op);
+    return 0;
+}
+
+static void
+zct_mark_thread_stacks(struct zct_scan *scan)
+{
+    _Py_FOR_EACH_TSTATE_BEGIN(scan->interp, p) {
+        _PyCStackRef *c_ref = ((_PyThreadStateImpl *)p)->c_stack_refs;
+        while (c_ref != NULL) {
+            zct_mark_stackref(c_ref->ref);
+            c_ref = c_ref->next;
+        }
+
+        for (_PyInterpreterFrame *f = p->current_frame; f != NULL; f = f->previous) {
+            if (f->owner >= FRAME_OWNED_BY_INTERPRETER) {
+                continue;
+            }
+            _PyStackRef *top = f->stackpointer;
+            if (top == NULL) {
+                // GH-129236: see gc_visit_thread_stacks().
+                scan->skip = 1;
+                continue;
+            }
+            zct_mark_stackref(f->f_funcobj);
+            zct_mark_stackref(f->f_executable);
+            while (top != f->localsplus) {
+                --top;
+                zct_mark_stackref(*top);
+                scan->n_stack_refs++;
+            }
+        }
+    }
+    _Py_FOR_EACH_TSTATE_END(scan->interp);
+}
+
+struct zct_visitor_args {
+    struct visitor_args base;   // must be first
+    struct zct_scan scan;
+};
+
+static bool
+zct_frames_visitor(const mi_heap_t *heap, const mi_heap_area_t *area,
+                   void *block, size_t block_size, void *args)
+{
+    PyObject *op = op_from_block(block, args, true);
+    if (op == NULL) {
+        return true;
+    }
+    struct zct_scan *scan = &((struct zct_visitor_args *)args)->scan;
+    scan->n_frames_objects++;
+    // Generators, coroutines, async generators and frame objects visit the
+    // deferred references in the frame they own (see _PyGC_VisitStackRef).
+    Py_TYPE(op)->tp_traverse(op, zct_visit_mark, NULL);
+    return true;
+}
+
+static void
+zct_mark_frame_objects(struct zct_visitor_args *args)
+{
+    PyInterpreterState *interp = args->scan.interp;
+    size_t offset = 0;
+    if (_PyMem_DebugEnabled()) {
+        offset += 2 * sizeof(size_t);
+    }
+    args->base.offset = offset;
+    HEAD_LOCK(&_PyRuntime);
+    _Py_FOR_EACH_TSTATE_UNLOCKED(interp, p) {
+        struct _mimalloc_thread_state *m = &((_PyThreadStateImpl *)p)->mimalloc;
+        if (!_Py_atomic_load_int(&m->initialized)) {
+            continue;
+        }
+        mi_heap_visit_blocks(&m->heaps[_Py_MIMALLOC_HEAP_GC_FRAMES], true,
+                             zct_frames_visitor, &args->base);
+    }
+    mi_abandoned_visit_blocks(interp->mimalloc.subproc,
+                              _Py_MIMALLOC_HEAP_GC_FRAMES, true,
+                              zct_frames_visitor, &args->base);
+    HEAD_UNLOCK(&_PyRuntime);
+}
+
+// Merge the per-thread refcounts (heap types, code objects, some dicts) so
+// that Py_REFCNT() is exact for them.
+static void
+zct_merge_per_thread_refcounts(PyInterpreterState *interp)
+{
+    _Py_FOR_EACH_TSTATE_BEGIN(interp, p) {
+        _PyObject_MergePerThreadRefcounts((_PyThreadStateImpl *)p);
+    }
+    _Py_FOR_EACH_TSTATE_END(interp);
+}
+
+// The scan proper; the world must be stopped. Dead entries are given a
+// (merged) refcount of one and pushed onto `dead`; the caller decrefs them
+// once the world is restarted. `in_gc` is true when called from the cyclic
+// GC's pause.
+static void
+zct_scan_world_stopped(PyInterpreterState *interp, int in_gc,
+                       _PyObjectStack *dead)
+{
+    assert(interp->stoptheworld.world_stopped);
+    PyTime_t t0, t1;
+    (void)PyTime_PerfCounterRaw(&t0);
+
+    struct zct_visitor_args args = {0};
+    struct zct_scan *scan = &args.scan;
+    scan->interp = interp;
+
+    if (!in_gc) {
+        // The cyclic GC does this itself before calling us.
+        zct_merge_per_thread_refcounts(interp);
+    }
+
+    // 1. Collect every thread's table (and the orphans of dead threads).
+    _Py_FOR_EACH_TSTATE_BEGIN(interp, p) {
+        _PyThreadStateImpl *ts = (_PyThreadStateImpl *)p;
+        zct_gather(scan, &ts->gc.zct);
+        ts->gc.zct_size = 0;
+        ts->gc.zct_requested = 0;
+    }
+    _Py_FOR_EACH_TSTATE_END(interp);
+    zct_gather(scan, &interp->gc.zct.orphans);
+
+    if (scan->n_entries > 0) {
+        // 2. Mark entries referenced from any frame.
+        zct_mark_thread_stacks(scan);
+        zct_mark_frame_objects(&args);
+    }
+
+    // 3. Sweep.
+    _PyThreadStateImpl *self = (_PyThreadStateImpl *)_PyThreadState_GET();
+    PyObject *op;
+    while ((op = _PyObjectStack_Pop(&scan->entries)) != NULL) {
+        int seen = gc_has_bit(op, ZCT_SEEN);
+        gc_clear_bit(op, ZCT_MEMBER | ZCT_SEEN);
+        if (_Py_IsImmortal(op) || Py_REFCNT(op) != _Py_REF_DEFERRED) {
+            // Revived: a new counted reference was created. It will be
+            // queued again if its count drops back to the bias.
+            gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            scan->n_revived++;
+            if (_PyType_IS_GC(Py_TYPE(op))) {
+                scan->n_revived_gc++;
+            }
+        }
+        else if (in_gc && (seen || scan->skip) &&
+                 _PyObject_GC_IS_TRACKED(op) && !gc_is_frozen(op)) {
+            // Referenced from a frame, but that frame may belong to a
+            // generator that this collection finds to be cyclic trash. The
+            // cyclic GC examines every tracked object, so let it decide; if
+            // the object survives it is examined again by the next
+            // collection.
+            gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            scan->n_kept++;
+        }
+        else if (seen || scan->skip) {
+            // Still referenced from a frame (or we could not tell): keep it.
+            if (_PyObjectStack_Push(&self->gc.zct, op) < 0) {
+                // Out of memory: it waits for the cyclic GC instead.
+                gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            }
+            else {
+                self->gc.zct_size++;
+            }
+            scan->n_kept++;
+        }
+        else if (in_gc && _PyObject_GC_IS_TRACKED(op) && !gc_is_frozen(op)) {
+            // Dead, inside a cyclic GC pause: leave it at the bias so that
+            // the GC finds it unreachable and collects it together with any
+            // cycle it anchors (a module and its dict, for example).
+            gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            scan->n_freed++;
+        }
+        else {
+            // Dead. Give it a reference that the caller drops after
+            // restarting the world. (The cyclic GC sees a live object.)
+            gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+            disable_deferred_refcounting(op);
+            merge_refcount(op, 1);
+            scan->n_freed++;
+            // On out of memory, leak it rather than free it during the
+            // pause.
+            (void)_PyObjectStack_Push(dead, op);
+        }
+    }
+
+    if (!in_gc && scan->n_revived_gc > 0) {
+        // Undo the deallocation recorded by _PyGC_ZCTPush(). (A cyclic
+        // collection resets the count itself.)
+        _Py_atomic_add_int(&interp->gc.young.count, (int)scan->n_revived_gc);
+    }
+
+    // Adapt the threshold so that the cost of a scan is amortized over the
+    // entries that trigger the next one: at least twice the survivors (a
+    // deep recursion holding deferred references must not cause
+    // back-to-back scans) and at least the size of the root set just
+    // walked (thread stacks and suspended frames), so that each entry pays
+    // O(1) scan work however many threads and generators there are.
+    Py_ssize_t threshold = 2 * scan->n_kept;
+    Py_ssize_t roots = scan->n_stack_refs + scan->n_frames_objects;
+    if (threshold < roots) {
+        threshold = roots;
+    }
+    if (threshold < ZCT_MIN_THRESHOLD) {
+        threshold = ZCT_MIN_THRESHOLD;
+    }
+    _Py_atomic_store_ssize_relaxed(&interp->gc.zct.threshold, threshold);
+
+    (void)PyTime_PerfCounterRaw(&t1);
+    int64_t ns = (int64_t)(t1 - t0);
+    struct _gc_runtime_state *gc = &interp->gc;
+    gc->zct.scans++;
+    gc->zct.entries += scan->n_entries;
+    gc->zct.revived += scan->n_revived;
+    gc->zct.kept += scan->n_kept;
+    gc->zct.freed += scan->n_freed;
+    gc->zct.frames_objects += scan->n_frames_objects;
+    gc->zct.stack_refs += scan->n_stack_refs;
+    gc->zct.total_ns += ns;
+    if (ns > gc->zct.max_ns) {
+        gc->zct.max_ns = ns;
+    }
+}
+
+// Free a stack of dead entries (refcount one each); return how many.
+static Py_ssize_t
+zct_free_dead(_PyObjectStack *dead)
+{
+    Py_ssize_t n = 0;
+    PyObject *op;
+    _PyThreadStateImpl *tstate = (_PyThreadStateImpl *)_PyThreadState_GET();
+    while ((op = _PyObjectStack_Pop(dead)) != NULL) {
+        if (_PyType_IS_GC(Py_TYPE(op))) {
+            // Its deallocation was already recorded by _PyGC_ZCTPush().
+            tstate->gc.alloc_count++;
+        }
+        Py_DECREF(op);
+        n++;
+    }
+    return n;
+}
+
+// One scan plus deallocation; gcstate->collecting must be held.
+static Py_ssize_t
+zct_collect_once(PyThreadState *tstate)
+{
+    PyInterpreterState *interp = tstate->interp;
+    _PyObjectStack dead = {NULL};
+    _PyEval_StopTheWorld(interp);
+    zct_scan_world_stopped(interp, 0, &dead);
+    _PyEval_StartTheWorld(interp);
+    return zct_free_dead(&dead);
+}
+
+// Freeing a dead entry can drop the count of another deferred object to the
+// bias (a module dict holding functions, for example). Scan again while the
+// previous round freed something and queued new entries.
+static Py_ssize_t
+zct_collect_cascade(PyThreadState *tstate, Py_ssize_t freed)
+{
+    _PyThreadStateImpl *ts = (_PyThreadStateImpl *)tstate;
+    Py_ssize_t total = 0;
+    for (int i = 0; i < 64 && freed > 0 && ts->gc.zct_size > 0; i++) {
+        freed = zct_collect_once(tstate);
+        total += freed;
+    }
+    return total;
+}
+
+Py_ssize_t
+_PyGC_ZCTCollect(PyThreadState *tstate)
+{
+    GCState *gcstate = &tstate->interp->gc;
+
+    _PyThreadStateImpl *ts = (_PyThreadStateImpl *)tstate;
+    Py_ssize_t total = 0;
+    for (int i = 0; i < 64; i++) {
+        int expected = 0;
+        if (!_Py_atomic_compare_exchange_int(&gcstate->collecting,
+                                             &expected, 1)) {
+            // The cyclic GC or another scan is running, and it may already
+            // have gathered the tables. Clear the request so that this
+            // thread's next push over the threshold asks again; otherwise
+            // its table grows until the next cyclic GC.
+            ts->gc.zct_requested = 0;
+            break;
+        }
+        PyInterpreterState *interp = tstate->interp;
+        _PyObjectStack dead = {NULL};
+        _PyEval_StopTheWorld(interp);
+        zct_scan_world_stopped(interp, 0, &dead);
+        _PyEval_StartTheWorld(interp);
+        // Free outside the lock: each dead entry is held by one counted
+        // reference, so a collection that starts meanwhile keeps it alive.
+        _Py_atomic_store_int(&gcstate->collecting, 0);
+        Py_ssize_t freed = zct_free_dead(&dead);
+        total += freed;
+        // Freeing can drop more objects to the bias (a module dict holding
+        // functions, for example): scan again while that keeps happening.
+        if (freed == 0 || ts->gc.zct_size == 0) {
+            break;
+        }
+    }
+    return total;
+}
+
+void
+_PyGC_ZCTAbandonThread(PyThreadState *tstate)
+{
+    _PyThreadStateImpl *ts = (_PyThreadStateImpl *)tstate;
+    GCState *gcstate = &tstate->interp->gc;
+    if (ts->gc.zct.head == NULL) {
+        return;
+    }
+    PyMutex_Lock(&gcstate->zct.mutex);
+    _PyObjectStack_Merge(&gcstate->zct.orphans, &ts->gc.zct);
+    PyMutex_Unlock(&gcstate->zct.mutex);
+    ts->gc.zct_size = 0;
+}
+
+void
+_PyGC_ZCTFini(PyInterpreterState *interp)
+{
+    // Objects still queued at this point are leaked, as deferred objects
+    // were before the ZCT. Just release the table memory.
+    GCState *gcstate = &interp->gc;
+    PyObject *op;
+    PyThreadState *ts = _PyThreadState_GET();
+    if (ts != NULL && ts->interp == interp) {
+        _PyGC_ZCTAbandonThread(ts);
+    }
+    while ((op = _PyObjectStack_Pop(&gcstate->zct.orphans)) != NULL) {
+        gc_clear_bit(op, _PyGC_BITS_ZCT_QUEUED);
+    }
+}
+
+
 static void
 merge_queued_objects(_PyThreadStateImpl *tstate, struct collection_state *state)
 {
@@ -923,7 +1403,7 @@ merge_queued_objects(_PyThreadStateImpl *tstate, struct collection_state *state)
         // Subtract one when merging because the queue had a reference.
         Py_ssize_t refcount = merge_refcount(op, -1);
 
-        if (refcount == 0) {
+        if (refcount == 0 || refcount == _Py_REF_DEFERRED) {
             queue_untracked_obj_decref(op, state);
         }
     }
@@ -2119,6 +2599,9 @@ gc_collect_internal(PyInterpreterState *interp, struct collection_state *state, 
 
     process_delayed_frees(interp, state);
 
+    // Find dead zero count table entries; gc_collect_main() frees them.
+    zct_scan_world_stopped(interp, 1, &state->zct_dead);
+
     #ifdef GC_ENABLE_MARK_ALIVE
     // If gc.freeze() was used, it seems likely that doing this "mark alive"
     // pass will not be a performance win.  Typically the majority of alive
@@ -2298,6 +2781,10 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
     };
 
     gc_collect_internal(interp, &state, generation);
+
+    // Free dead zero count table entries found during the pause, and the
+    // deferred objects that this frees in turn.
+    zct_collect_cascade(tstate, zct_free_dead(&state.zct_dead));
 
     m = state.collected;
     n = state.uncollectable;
@@ -2684,6 +3171,7 @@ _PyGC_Fini(PyInterpreterState *interp)
     GCState *gcstate = &interp->gc;
     Py_CLEAR(gcstate->garbage);
     Py_CLEAR(gcstate->callbacks);
+    _PyGC_ZCTFini(interp);
     PyMem_RawFree(gcstate->generation_stats);
     gcstate->generation_stats = NULL;
 
@@ -2765,6 +3253,18 @@ _PyObject_GC_Link(PyObject *op)
 void
 _Py_RunGC(PyThreadState *tstate)
 {
+    _PyThreadStateImpl *ts = (_PyThreadStateImpl *)tstate;
+    if (ts->gc.zct_requested ||
+        (ts->gc.zct_size > 0 && gc_should_collect(&tstate->interp->gc)))
+    {
+        // Runs even when the cyclic GC is disabled: this is reference
+        // counting, not cycle collection. It also runs first when the
+        // cyclic GC is due: objects waiting in the table (and everything
+        // they own) count as live young objects, and freeing them is much
+        // cheaper than a collection, which gc_collect_main() then skips if
+        // the count drops below the threshold.
+        _PyGC_ZCTCollect(tstate);
+    }
     if (!PyGC_IsEnabled()) {
         return;
     }

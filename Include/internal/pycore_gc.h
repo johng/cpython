@@ -43,6 +43,7 @@ static inline PyObject* _Py_FROM_GC(PyGC_Head *gc) {
 #  define _PyGC_BITS_SHARED         (1<<4)
 #  define _PyGC_BITS_ALIVE          (1<<5)    // Reachable from a known root.
 #  define _PyGC_BITS_DEFERRED       (1<<6)    // Use deferred reference counting
+#  define _PyGC_BITS_ZCT_QUEUED     (1<<7)    // In the zero count table (hint)
 #endif
 
 #ifdef Py_GIL_DISABLED
@@ -346,6 +347,17 @@ extern PyObject *_PyGC_GetReferrers(PyInterpreterState *interp, PyObject *objs);
 
 // Functions to clear types free lists
 extern void _PyGC_ClearAllFreeLists(PyInterpreterState *interp);
+
+#ifdef Py_GIL_DISABLED
+// Zero count table for deferred reference counting (gc_free_threading.c).
+// Queue a deferred object whose refcount dropped to _Py_REF_DEFERRED.
+PyAPI_FUNC(void) _PyGC_ZCTPush(PyObject *op);
+// Run a ZCT scan (stop-the-world) and free unreferenced entries.
+PyAPI_FUNC(Py_ssize_t) _PyGC_ZCTCollect(PyThreadState *tstate);
+// Hand a dying thread's ZCT entries to the interpreter.
+extern void _PyGC_ZCTAbandonThread(PyThreadState *tstate);
+extern void _PyGC_ZCTFini(PyInterpreterState *interp);
+#endif
 extern void _Py_RunGC(PyThreadState *tstate);
 
 union _PyStackRef;

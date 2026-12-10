@@ -1393,7 +1393,7 @@ free_work_item(uintptr_t ptr, delayed_dealloc_cb cb, void *state)
             return;
         }
         Py_ssize_t refcount = _Py_ExplicitMergeRefcount(obj, -1);
-        if (refcount == 0) {
+        if (refcount == 0 || refcount == _Py_REF_DEFERRED) {
             cb(obj, state);
         }
 #else
@@ -1481,14 +1481,13 @@ free_delayed(uintptr_t ptr, size_t size)
     if (buf == NULL) {
         // failed to allocate a buffer, free immediately
         PyObject *to_dealloc = NULL;
+        Py_ssize_t refcount = -1;
         _PyEval_StopTheWorld(tstate->base.interp);
         if (work_item_should_decref(ptr)) {
             PyObject *obj = (PyObject *)(ptr - 1);
             if (!_Py_IsImmortal(obj)) {
-                Py_ssize_t refcount = _Py_ExplicitMergeRefcount(obj, -1);
-                if (refcount == 0) {
-                    to_dealloc = obj;
-                }
+                refcount = _Py_ExplicitMergeRefcount(obj, -1);
+                to_dealloc = obj;
             }
         }
         else {
@@ -1496,7 +1495,7 @@ free_delayed(uintptr_t ptr, size_t size)
         }
         _PyEval_StartTheWorld(tstate->base.interp);
         if (to_dealloc != NULL) {
-            _Py_Dealloc(to_dealloc);
+            _Py_DeallocIfUnreferenced(to_dealloc, refcount);
         }
         return;
     }

@@ -2030,6 +2030,9 @@ PyThreadState_Clear(PyThreadState *tstate)
     // free our local refcount array.
     _PyObject_FinalizePerThreadRefcounts(tstate_impl);
 
+    // Hand our zero count table entries to the interpreter.
+    _PyGC_ZCTAbandonThread(tstate);
+
     // Remove ourself from the biased reference counting table of threads.
     _Py_brc_remove_thread(tstate);
 
@@ -3587,6 +3590,7 @@ tstate_mimalloc_bind(PyThreadState *tstate)
         [_Py_MIMALLOC_HEAP_OBJECT] = base_offset,
         [_Py_MIMALLOC_HEAP_GC] = base_offset,
         [_Py_MIMALLOC_HEAP_GC_PRE] = base_offset + 2 * sizeof(PyObject *),
+        [_Py_MIMALLOC_HEAP_GC_FRAMES] = base_offset,
     };
 
     // Initialize each heap
@@ -3600,6 +3604,7 @@ tstate_mimalloc_bind(PyThreadState *tstate)
     mts->heaps[_Py_MIMALLOC_HEAP_OBJECT].page_use_qsbr = true;
     mts->heaps[_Py_MIMALLOC_HEAP_GC].page_use_qsbr = true;
     mts->heaps[_Py_MIMALLOC_HEAP_GC_PRE].page_use_qsbr = true;
+    mts->heaps[_Py_MIMALLOC_HEAP_GC_FRAMES].page_use_qsbr = true;
 
     // By default, object allocations use _Py_MIMALLOC_HEAP_OBJECT.
     // _PyObject_GC_New() and similar functions temporarily override this to

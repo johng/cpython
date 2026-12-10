@@ -3115,6 +3115,34 @@ has_deferred_refcount(PyObject *self, PyObject *op)
     return PyBool_FromLong(_PyObject_HasDeferredRefcount(op));
 }
 
+#ifdef Py_GIL_DISABLED
+static PyObject *
+zct_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    struct _gc_runtime_state *gc = &interp->gc;
+    // Read without stopping the world: this is a debugging aid.
+    return Py_BuildValue(
+        "{sn sn sn sn sn sn sn sn sL sL}",
+        "scans", gc->zct.scans,
+        "entries", gc->zct.entries,
+        "revived", gc->zct.revived,
+        "kept", gc->zct.kept,
+        "freed", gc->zct.freed,
+        "frames_objects", gc->zct.frames_objects,
+        "stack_refs", gc->zct.stack_refs,
+        "threshold", gc->zct.threshold,
+        "total_ns", (long long)gc->zct.total_ns,
+        "max_ns", (long long)gc->zct.max_ns);
+}
+
+static PyObject *
+zct_collect(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    return PyLong_FromSsize_t(_PyGC_ZCTCollect(_PyThreadState_GET()));
+}
+#endif
+
 static PyObject *
 get_tracked_heap_size(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
@@ -3599,6 +3627,10 @@ static PyMethodDef module_functions[] = {
     {"get_static_builtin_types", get_static_builtin_types, METH_NOARGS},
     {"identify_type_slot_wrappers", identify_type_slot_wrappers, METH_NOARGS},
     {"has_deferred_refcount", has_deferred_refcount, METH_O},
+#ifdef Py_GIL_DISABLED
+    {"zct_stats", zct_stats, METH_NOARGS},
+    {"zct_collect", zct_collect, METH_NOARGS},
+#endif
     {"get_tracked_heap_size", get_tracked_heap_size, METH_NOARGS},
     {"is_static_immortal", is_static_immortal, METH_O},
     {"incref_decref_delayed", incref_decref_delayed, METH_O},
