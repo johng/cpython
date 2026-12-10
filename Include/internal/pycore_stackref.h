@@ -838,6 +838,25 @@ _Py_TryIncrefCompareStackRef(PyObject **src, PyObject *op, _PyStackRef *out)
     return 0;
 }
 
+// EXPERIMENT: an attribute of a deferred (shared) object that another thread
+// owns is deferred too, so later loads of it from any thread are uncounted.
+// The reference is taken first, so the object is alive when it is marked.
+static inline int
+_Py_TryIncrefCompareStackRefDeferShared(PyObject *owner, PyObject **src,
+                                        PyObject *op, _PyStackRef *out)
+{
+    if (!_Py_TryIncrefCompareStackRef(src, op, out)) {
+        return 0;
+    }
+    if (!_PyObject_HasDeferredRefcount(op) &&
+        _PyObject_HasDeferredRefcount(owner) &&
+        !_Py_IsOwnedByCurrentThread(op))
+    {
+        (void)PyUnstable_Object_EnableDeferredRefcount(op);
+    }
+    return 1;
+}
+
 static inline int
 _Py_TryXGetStackRef(PyObject **src, _PyStackRef *out)
 {

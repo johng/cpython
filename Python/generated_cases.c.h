@@ -9024,7 +9024,7 @@
                     JUMP_TO_PREDICTED(LOAD_ATTR);
                 }
                 #ifdef Py_GIL_DISABLED
-                int increfed = _Py_TryIncrefCompareStackRef(value_ptr, attr_o, &attr);
+                int increfed = _Py_TryIncrefCompareStackRefDeferShared(owner_o, value_ptr, attr_o, &attr);
                 if (!increfed) {
                     if (true) {
                         UPDATE_MISS_STATS(LOAD_ATTR);
