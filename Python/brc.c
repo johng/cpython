@@ -94,9 +94,7 @@ _Py_brc_queue_object(PyObject *ob)
         // merging because we've stolen a reference.
         Py_ssize_t refcount = _Py_ExplicitMergeRefcount(ob, -1);
         PyMutex_Unlock(&bucket->mutex);
-        if (refcount == 0) {
-            _Py_Dealloc(ob);
-        }
+        _Py_DeallocIfUnreferenced(ob, refcount);
         return;
     }
 
@@ -109,9 +107,7 @@ _Py_brc_queue_object(PyObject *ob)
         Py_ssize_t refcount = _Py_ExplicitMergeRefcount(ob, -1);
         _PyEval_StartTheWorld(interp);
 
-        if (refcount == 0) {
-            _Py_Dealloc(ob);
-        }
+        _Py_DeallocIfUnreferenced(ob, refcount);
         return;
     }
 
@@ -144,9 +140,7 @@ merge_queued_objects(_PyObjectStack *to_merge)
     while ((ob = _PyObjectStack_Pop(to_merge)) != NULL) {
         // Subtract one when merging because the queue had a reference.
         Py_ssize_t refcount = _Py_ExplicitMergeRefcount(ob, -1);
-        if (refcount == 0) {
-            _Py_Dealloc(ob);
-        }
+        _Py_DeallocIfUnreferenced(ob, refcount);
     }
 }
 

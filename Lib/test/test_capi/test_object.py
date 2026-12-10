@@ -184,10 +184,12 @@ class EnableDeferredRefcountingTest(unittest.TestCase):
         foo = []
         self.assertEqual(_testcapi.pyobject_enable_deferred_refcount(foo), int(support.Py_GIL_DISABLED))
 
-        # The object must be tracked by the GC
+        # The object does not need to be tracked by the GC
         not_gc_tracked = tuple([1, 2])
         self.assertFalse(gc.is_tracked(not_gc_tracked))
-        self.assertEqual(_testcapi.pyobject_enable_deferred_refcount(not_gc_tracked), 0)
+        self.assertEqual(_testcapi.pyobject_enable_deferred_refcount(not_gc_tracked), int(support.Py_GIL_DISABLED))
+        if support.Py_GIL_DISABLED:
+            self.assertTrue(_testinternalcapi.has_deferred_refcount(not_gc_tracked))
 
         # Make sure reference counting works on foo now
         self.assertEqual(foo, [])
@@ -212,6 +214,22 @@ class EnableDeferredRefcountingTest(unittest.TestCase):
 
         if support.Py_GIL_DISABLED:
             self.assertTrue(_testinternalcapi.has_deferred_refcount(silly_list))
+
+    @unittest.skipUnless(support.Py_GIL_DISABLED, "requires free threading")
+    def test_deferred_refcount_freed_without_gc(self):
+        import weakref
+
+        class C:
+            pass
+
+        obj = C()
+        self.assertEqual(_testcapi.pyobject_enable_deferred_refcount(obj), 1)
+        wr = weakref.ref(obj)
+        with support.disable_gc():
+            del obj
+            # The zero count table frees it; no cyclic collection needed.
+            _testinternalcapi.zct_collect()
+            self.assertIsNone(wr())
 
 
 class IsUniquelyReferencedTest(unittest.TestCase):

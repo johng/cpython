@@ -20,6 +20,11 @@ extern "C" {
 struct _gc_thread_state {
     /* Thread-local allocation count. */
     Py_ssize_t alloc_count;
+    /* Zero count table: deferred objects whose counted refcount reached
+       zero, pushed by this thread. */
+    _PyObjectStack zct;
+    Py_ssize_t zct_size;
+    int zct_requested;
 };
 #endif
 

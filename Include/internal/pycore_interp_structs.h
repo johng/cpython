@@ -270,6 +270,25 @@ struct _gc_runtime_state {
 #ifdef Py_GIL_DISABLED
     /* True if gc.freeze() has been used. */
     int freeze_active;
+
+    /* Zero count table (deferred reference counting). */
+    struct {
+        /* Entries from threads that exited; protected by mutex. */
+        PyMutex mutex;
+        _PyObjectStack orphans;
+        /* A thread schedules a scan when its own table reaches this size. */
+        Py_ssize_t threshold;
+        /* Statistics (written during stop-the-world). */
+        Py_ssize_t scans;
+        Py_ssize_t entries;         /* unique entries examined */
+        Py_ssize_t revived;         /* refcount > 0 again */
+        Py_ssize_t kept;            /* still referenced from a frame */
+        Py_ssize_t freed;
+        Py_ssize_t frames_objects;  /* generator/frame objects traversed */
+        Py_ssize_t stack_refs;      /* thread stack slots examined */
+        int64_t total_ns;           /* time with the world stopped */
+        int64_t max_ns;
+    } zct;
 #else
     PyGC_Head *generation0;
 #endif

@@ -14,6 +14,17 @@ extern "C" {
 #endif
 
 #ifdef Py_GIL_DISABLED
+// Objects that may own an interpreter frame (and so hold deferred stack
+// references that are not on any thread's stack). They get their own heap so
+// that the zero count table scan can find them without walking the whole
+// GC heap.
+static inline int
+_PyType_OwnsFrames(PyTypeObject *tp)
+{
+    return (tp == &PyGen_Type || tp == &PyCoro_Type ||
+            tp == &PyAsyncGen_Type || tp == &PyFrame_Type);
+}
+
 static inline mi_heap_t *
 _PyObject_GetAllocationHeap(_PyThreadStateImpl *tstate, PyTypeObject *tp)
 {
@@ -22,6 +33,9 @@ _PyObject_GetAllocationHeap(_PyThreadStateImpl *tstate, PyTypeObject *tp)
         return &m->heaps[_Py_MIMALLOC_HEAP_GC_PRE];
     }
     else if (_PyType_IS_GC(tp)) {
+        if (_PyType_OwnsFrames(tp)) {
+            return &m->heaps[_Py_MIMALLOC_HEAP_GC_FRAMES];
+        }
         return &m->heaps[_Py_MIMALLOC_HEAP_GC];
     }
     else {

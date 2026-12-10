@@ -21,7 +21,10 @@ extern "C" {
 
 // This value is added to `ob_ref_shared` for objects that use deferred
 // reference counting so that they are not immediately deallocated when the
-// non-deferred reference count drops to zero.
+// non-deferred reference count drops to zero. When the count drops to this
+// value instead, the object is queued in the zero count table, and a later
+// scan frees it if no frame still refers to it (see "zero count table" in
+// Python/gc_free_threading.c).
 //
 // The value is half the maximum shared refcount because the low two bits of
 // `ob_ref_shared` are used for flags.
@@ -266,6 +269,20 @@ _Py_REF_IS_MERGED(Py_ssize_t ob_ref_shared)
 // Merge the local and shared reference count fields and add `extra` to the
 // refcount when merging.
 Py_ssize_t _Py_ExplicitMergeRefcount(PyObject *op, Py_ssize_t extra);
+
+// Deallocate `op` if `refcount`, its merged refcount, is zero. A deferred
+// object whose count is down to the bias may still be referenced from
+// frames: queue it in the zero count table instead.
+static inline void
+_Py_DeallocIfUnreferenced(PyObject *op, Py_ssize_t refcount)
+{
+    if (refcount == 0) {
+        _Py_Dealloc(op);
+    }
+    else if (refcount == _Py_REF_DEFERRED) {
+        _PyGC_ZCTPush(op);
+    }
+}
 #endif // !defined(Py_GIL_DISABLED)
 
 #ifdef Py_REF_DEBUG

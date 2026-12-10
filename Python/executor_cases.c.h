@@ -12312,7 +12312,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             #ifdef Py_GIL_DISABLED
-            int increfed = _Py_TryIncrefCompareStackRef(value_ptr, attr_o, &attr);
+            int increfed = _Py_TryIncrefCompareStackRefDeferShared(owner_o, value_ptr, attr_o, &attr);
             if (!increfed) {
                 if (true) {
                     UOP_STAT_INC(uopcode, miss);
@@ -12353,7 +12353,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             #ifdef Py_GIL_DISABLED
-            int increfed = _Py_TryIncrefCompareStackRef(value_ptr, attr_o, &attr);
+            int increfed = _Py_TryIncrefCompareStackRefDeferShared(owner_o, value_ptr, attr_o, &attr);
             if (!increfed) {
                 if (true) {
                     UOP_STAT_INC(uopcode, miss);
@@ -12395,7 +12395,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             #ifdef Py_GIL_DISABLED
-            int increfed = _Py_TryIncrefCompareStackRef(value_ptr, attr_o, &attr);
+            int increfed = _Py_TryIncrefCompareStackRefDeferShared(owner_o, value_ptr, attr_o, &attr);
             if (!increfed) {
                 if (true) {
                     UOP_STAT_INC(uopcode, miss);
